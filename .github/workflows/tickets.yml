@@ -65,22 +65,47 @@ jobs:
                   key = day+' '+time
                   if key not in found or (amount is not None and (found[key] is None or amount < found[key])): found[key] = amount
               return found
+          def official_schedule():
+              q = {'recid':'6819337901','feeduid':'461932928031-221108730701','groupid':'1790381548253000005','slice':'1','size':'100','fields':json.dumps(['title','Time','input','link']),'getparts':'true','v':'2','projectid':'2942584'}
+              endpoint = 'https://feeds.tildaapi.com/api/v2/getfeed/?'+urllib.parse.urlencode(q)
+              response = json.loads(fetch(endpoint))
+              result = response.get('result',{})
+              if not response.get('success') or result.get('title') != 'Афиша Москва': raise RuntimeError('Official Moscow schedule unavailable')
+              found = {}
+              for post in result.get('posts',[]):
+                  fields = post.get('fields',{})
+                  if 'хулиган' not in fields.get('title','').lower() or 'исповедь' not in fields.get('title','').lower(): continue
+                  when = fields.get('Time','')
+                  if not isinstance(when,str) or not re.match(r'^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}',when): continue
+                  link = (fields.get('link') or {}).get('url','')
+                  if urllib.parse.urlparse(link).hostname not in {'fondbezrukova.ru','www.fondbezrukova.ru'}: link = 'https://fondbezrukova.ru/afisha'
+                  found[when[:10]+' '+when[11:16]] = (fields.get('input',''),link)
+              return found
           def describe(key, amount):
               day, time = key.split(' ',1)
               date = datetime.date.fromisoformat(day).strftime('%d.%m.%Y')
               price = ('от '+f'{amount:,}'.replace(',',' ')+' ₽') if amount is not None else 'цена на сайте'
               return date+' '+time+' — '+price
           try:
-              current = schedule()
-              print('Available session dates:', ', '.join(sorted(current)))
-              if not current: raise RuntimeError('No available sessions found; cannot verify sale status')
+              current = {}; official = {}; sources = []
+              try:
+                  current = schedule(); sources.append('Яндекс Афиша')
+              except Exception: print('Yandex schedule unavailable')
+              try:
+                  official = official_schedule(); sources.append('Фонд Сергея Безрукова')
+              except Exception: print('Official schedule unavailable')
+              if not sources: raise RuntimeError('Both sources unavailable')
+              for key in official: current.setdefault(key, None)
+              print('Moscow session dates:', ', '.join(sorted(current)))
               state = pathlib.Path('seen.json')
               seen = set(json.loads(state.read_text())) if state.exists() else set()
               if os.environ.get('SEND_TEST') == 'true':
-                  send('✅ Облачный бот работает! Текущие даты в Москве:\n'+'\n'.join(describe(k,v) for k,v in sorted(current.items()))+'\n'+url)
+                  send('✅ Облачный бот работает! Проверены: '+', '.join(sources)+'\n'+'\n'.join(describe(k,v) for k,v in sorted(current.items()))+'\n'+url)
               for key, amount in sorted(current.items()):
                   if key[:10] <= '2027-02-11' or key in seen: continue
-                  send('🎭 Новая дата в Москве! «Хулиган. Исповедь» — Сергей Безруков\n'+describe(key,amount)+'\n'+url)
+                  place, link = official.get(key, ('',url))
+                  note = 'Новая дата в официальной афише; наличие уточняй на странице покупки.' if key in official and amount is None else 'Билеты в продаже на Яндекс Афише.'
+                  send('🎭 Новая дата в Москве! «Хулиган. Исповедь» — Сергей Безруков\n'+describe(key,amount)+'\n'+place+'\n'+note+'\n'+link+(('\n'+url) if link != url and amount is not None else ''))
                   seen.add(key)
                   state.write_text(json.dumps(sorted(seen),ensure_ascii=False)+'\n')
           except Exception as exc:
