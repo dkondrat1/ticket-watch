@@ -31,7 +31,7 @@ jobs:
           token = os.environ.get('TELEGRAM_TOKEN', '')
           chat = os.environ.get('TELEGRAM_CHAT_ID', '')
           moscow_today = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=3)).date().isoformat()
-          if moscow_today > '2027-03-31':
+          if moscow_today > '2027-09-01':
               print('Monitoring period ended'); sys.exit(0)
           if not token or not chat:
               print('Configure repository secrets first'); sys.exit(0)
