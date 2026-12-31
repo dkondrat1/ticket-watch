@@ -1,0 +1,99 @@
+name: Check tickets
+on:
+  schedule:
+    - cron: '2-57/5 * * * *'
+  workflow_dispatch:
+    inputs:
+      send_test:
+        description: Send a one-time Telegram test message
+        type: boolean
+        default: true
+permissions:
+  contents: write
+concurrency:
+  group: ticket-watch
+  cancel-in-progress: false
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - name: Check public Moscow schedule
+        env:
+          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          SEND_TEST: ${{ github.event_name == 'workflow_dispatch' && inputs.send_test }}
+        run: |
+          python3 - <<'PY'
+          import os, json, re, datetime, pathlib, urllib.request, urllib.parse, sys
+          url = 'https://afisha.yandex.ru/moscow/musical-play/khuligan-ispoved'
+          token = os.environ.get('TELEGRAM_TOKEN', '')
+          chat = os.environ.get('TELEGRAM_CHAT_ID', '')
+          moscow_today = (datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=3)).date().isoformat()
+          if moscow_today > '2027-03-31':
+              print('Monitoring period ended'); sys.exit(0)
+          if not token or not chat:
+              print('Configure repository secrets first'); sys.exit(0)
+          def fetch(url, data=None):
+              request = urllib.request.Request(url, data=data, headers={'User-Agent':'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/131.0 Safari/537.36'})
+              with urllib.request.urlopen(request, timeout=25) as response:
+                  return response.read().decode('utf-8')
+          def send(text):
+              try:
+                  payload = urllib.parse.urlencode({'chat_id':chat,'text':text}).encode()
+                  result = json.loads(fetch('https://api.telegram.org/bot'+token+'/sendMessage', payload))
+                  if not result.get('ok'): raise RuntimeError()
+              except Exception:
+                  raise RuntimeError('Telegram delivery failed; verify secrets') from None
+          def schedule():
+              page = fetch(url)
+              marker = re.search(r'\{"__typename":"EventScheduleInfo","dates":',page)
+              if not marker: raise RuntimeError('Moscow schedule unavailable')
+              decoder = json.JSONDecoder()
+              dates = set(decoder.raw_decode(page[marker.start():])[0]['dates'])
+              found = {}
+              for match in re.finditer(r'\{"__typename":"ScheduleSession","date":',page):
+                  try: session = decoder.raw_decode(page[match.start():])[0]
+                  except ValueError: continue
+                  day = session.get('date'); ticket = session.get('ticket') or {}
+                  if day not in dates or ticket.get('saleStatus') != 'available': continue
+                  price = ticket.get('price') or {}
+                  value = price.get('min',price.get('value')) if price.get('currency')=='rub' else None
+                  amount = int(value)//100 if isinstance(value,(int,float)) else None
+                  time = session.get('datetime','')[11:16]
+                  key = day+' '+time
+                  if key not in found or (amount is not None and (found[key] is None or amount < found[key])): found[key] = amount
+              return found
+          def describe(key, amount):
+              day, time = key.split(' ',1)
+              date = datetime.date.fromisoformat(day).strftime('%d.%m.%Y')
+              price = ('от '+f'{amount:,}'.replace(',',' ')+' ₽') if amount is not None else 'цена на сайте'
+              return date+' '+time+' — '+price
+          try:
+              current = schedule()
+              print('Available session dates:', ', '.join(sorted(current)))
+              if not current: raise RuntimeError('No available sessions found; cannot verify sale status')
+              state = pathlib.Path('seen.json')
+              seen = set(json.loads(state.read_text())) if state.exists() else set()
+              if os.environ.get('SEND_TEST') == 'true':
+                  send('✅ Облачный бот работает! Текущие даты в Москве:\n'+'\n'.join(describe(k,v) for k,v in sorted(current.items()))+'\n'+url)
+              for key, amount in sorted(current.items()):
+                  if key[:10] <= '2027-02-11' or key in seen: continue
+                  send('🎭 Новая дата в Москве! «Хулиган. Исповедь» — Сергей Безруков\n'+describe(key,amount)+'\n'+url)
+                  seen.add(key)
+                  state.write_text(json.dumps(sorted(seen),ensure_ascii=False)+'\n')
+          except Exception as exc:
+              print('Check failed:', type(exc).__name__)
+              sys.exit(1)
+          PY
+      - name: Save notified dates only
+        if: always()
+        run: |
+          if [ -f seen.json ]; then
+            git add -- seen.json
+            if ! git diff --cached --quiet; then
+              git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m 'Record notified dates'
+              git push
+            fi
+          fi
